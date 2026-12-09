@@ -51,10 +51,12 @@ class _Controller implements InAppWebViewController {
   final Map<String, Function> handlers = {};
   final nameLookup = Completer<String>();
   var nameLookups = 0;
+  final scripts = <String>[];
   @override
   dynamic noSuchMethod(Invocation invocation) {
     if (invocation.memberName == #evaluateJavascript) {
       nameLookups++;
+      scripts.add(invocation.namedArguments[#source] as String);
       return nameLookup.future;
     }
     if (invocation.memberName == #addJavaScriptHandler) {
@@ -572,6 +574,107 @@ void main() {
     });
   }
 
+  testWidgets('injection JSON-encodes the launch metadata', (tester) async {
+    final platform = _Platform();
+    final previous = InAppWebViewPlatform.instance;
+    InAppWebViewPlatform.instance = platform;
+    addTearDown(() => InAppWebViewPlatform.instance = previous ?? _Platform());
+    final repository = PendingQuizScoreRepository(
+      read: () async => null,
+      write: (_) async {},
+    );
+    const name = 'Lesson "quoted" \\ path\nNext line';
+    await tester.pumpWidget(Provider.value(
+      value: repository,
+      child: MaterialApp(
+          home: WebViewScreen(
+        moduleId: '1513',
+        moduleName: name,
+        urlRequest: URLRequest(url: WebUri('https://example.invalid')),
+      )),
+    ));
+    final controller = _Controller();
+    controller.nameLookup.complete('');
+    final dynamic created = platform.params.onWebViewCreated;
+    await created(controller);
+    final dynamic loaded = platform.params.onLoadStop;
+    await loaded(controller, WebUri('https://example.invalid'));
+    expect(controller.scripts.first, contains('window.moduleId = "1513";'));
+    expect(controller.scripts.first,
+        contains('window.moduleName = ${jsonEncode(name)};'));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'legacy results use only the active launch and preserve pending scores',
+      (tester) async {
+    final platform = _Platform();
+    final previous = InAppWebViewPlatform.instance;
+    InAppWebViewPlatform.instance = platform;
+    addTearDown(() => InAppWebViewPlatform.instance = previous ?? _Platform());
+    var raw = '{"99":{"module_name":"Pending","score":70}}';
+    final repository = PendingQuizScoreRepository(
+      read: () async => raw,
+      write: (value) async => raw = value,
+    );
+    Future<void> launch(String id) async {
+      await tester.pumpWidget(Provider.value(
+        value: repository,
+        child: MaterialApp(
+            home: WebViewScreen(
+          moduleId: id,
+          moduleName: 'Launch $id',
+          urlRequest: URLRequest(url: WebUri('https://example.invalid/$id')),
+        )),
+      ));
+    }
+
+    await launch('1513');
+    final dynamic oldConsole = platform.params.onConsoleMessage;
+    final controller = _Controller();
+    Future<void> send(dynamic callback, Object data) async {
+      await callback(controller, ConsoleMessage(message: jsonEncode(data)));
+      await tester.pump();
+    }
+
+    await send(oldConsole, {'quiz_score': 82.35});
+    var scores = await repository.readAll();
+    expect(scores['1513']['score'], 82.35);
+    expect(scores['1513']['module_name'], 'Launch 1513');
+    expect(scores['99'], {'module_name': 'Pending', 'score': 70});
+    for (final data in [
+      {'event': 'loaded'},
+      {'module_id': '1513', 'status': 'ready'},
+      {'module_id': '1514', 'quiz_score': 90},
+      {'quiz_score': -1},
+      {'quiz_score': 100.1},
+      {'quiz_score': 'NaN'},
+    ]) {
+      final before = raw;
+      await send(oldConsole, data);
+      expect(raw, before);
+    }
+    await launch('1514');
+    final dynamic newConsole = platform.params.onConsoleMessage;
+    final before = raw;
+    await send(oldConsole, {'quiz_score': 99});
+    expect(raw, before,
+        reason: 'A delayed callback from the prior launch is stale.');
+    await send(newConsole, {'quiz_score': 75});
+    scores = await repository.readAll();
+    expect(scores['1513']['score'], 82.35);
+    expect(scores['1514']['score'], 75);
+    expect(scores['1514']['module_name'], 'Launch 1514');
+    await launch('');
+    final dynamic invalidConsole = platform.params.onConsoleMessage;
+    final saved = raw;
+    await send(invalidConsole, {'quiz_score': 82.35});
+    await send(invalidConsole, {'module_id': '1513', 'quiz_score': 82.35});
+    expect(raw, saved);
+    expect(controller.nameLookups, 0);
+    expect(tester.takeException(), isNull);
+  });
+
   for (final compiler in [true, false]) {
     testWidgets(
         '${compiler ? "compiler" : "Storyline"} validates incoming results without losing saved scores',
@@ -637,7 +740,7 @@ void main() {
         await send({
           'module_id': '1234',
           'module_name': 'Lesson',
-          if (value != null) 'quiz_score': value
+          'quiz_score': value
         });
         expect(raw, before);
         expect(writes, count);
@@ -645,7 +748,6 @@ void main() {
             findsOneWidget);
       }
       for (final id in [
-        null,
         '',
         'unknown',
         'abc',
@@ -658,11 +760,8 @@ void main() {
       ]) {
         final before = raw;
         final count = writes;
-        await send({
-          if (id != null) 'module_id': id,
-          'module_name': 'Lesson',
-          'quiz_score': 95
-        });
+        await send(
+            {'module_id': id, 'module_name': 'Lesson', 'quiz_score': 95});
         expect(raw, before);
         expect(writes, count);
       }
@@ -682,7 +781,7 @@ void main() {
         'module_name': 'Compiler lesson',
         'quiz_score': 0
       });
-      expect((jsonDecode(raw) as Map)['00123456']['score'], 0);
+      expect((jsonDecode(raw) as Map).containsKey('00123456'), isFalse);
       expect(tester.takeException(), isNull);
     });
     testWidgets(

@@ -5,7 +5,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:open_file/open_file.dart';
 import 'package:path/path.dart' as p;
 
@@ -36,10 +35,17 @@ class _WebViewScreenState extends State<WebViewScreen> {
 
   bool _isOpeningPdf = false;
   late InAppWebViewController _webViewController;
-  final FlutterSecureStorage secureStorage = const FlutterSecureStorage();
 
   @override
   Widget build(BuildContext context) {
+    final launchId = widget.moduleId;
+    final launchName = widget.moduleName;
+    final launchRequest = widget.urlRequest;
+    bool isCurrentLaunch() =>
+        mounted &&
+        widget.moduleId == launchId &&
+        identical(widget.urlRequest, launchRequest);
+
     return Scaffold(
       body: SafeArea(
         child: Stack(
@@ -118,6 +124,9 @@ class _WebViewScreenState extends State<WebViewScreen> {
                     try {
                       final saved = await _storeScoreInSecureStorage(
                         args.isEmpty ? null : args.first,
+                        launchId: launchId,
+                        launchName: launchName,
+                        isCurrentLaunch: isCurrentLaunch,
                       );
 
                       if (saved) print("✅ Compiler score saved successfully");
@@ -134,22 +143,22 @@ class _WebViewScreenState extends State<WebViewScreen> {
                     "🚀 WebView attempting to load: ${widget.urlRequest.url}");
                 print("✅ Page finished loading: $url");
 
-                // Retrieve authentication details
-                String? moduleId = await secureStorage.read(key: "module_id");
-                String? moduleName =
-                    await secureStorage.read(key: "module_name");
+                // Use the identity supplied by this Flutter module launch.
+                final moduleId = launchId;
+                final moduleName = launchName;
+                if (!isCurrentLaunch()) return;
 
-                print("📌 Stored Data Before Injection:");
+                print("📌 Launch Data Before Injection:");
                 print("🔹 ModuleID: $moduleId");
                 print("🔹 ModuleName: $moduleName");
 
-                if (moduleId != null &&
+                if (validQuizModuleId(moduleId) != null &&
                     moduleName != null &&
                     moduleName.isNotEmpty) {
                   // Inject JavaScript into WebView
                   await _webViewController.evaluateJavascript(source: """
-                      window.moduleId = "$moduleId"; // ✅ Make sure it is window.moduleId
-                      window.moduleName = "$moduleName";
+                      window.moduleId = ${jsonEncode(moduleId)}; // ✅ Make sure it is window.moduleId
+                      window.moduleName = ${jsonEncode(moduleName)};
                       console.log("✅ Injected moduleId: " + window.moduleId);
                       console.log("✅ Injected moduleName: " + window.moduleName);
                     """);
@@ -251,7 +260,6 @@ class _WebViewScreenState extends State<WebViewScreen> {
                       final decoded =
                           json.decode(cleanMessage.substring(jsonStart));
                       if (decoded is Map<String, dynamic> &&
-                          validQuizModuleId(decoded['module_id']) != null &&
                           validQuizScore(decoded['quiz_score']) != null) {
                         scoreMessage = decoded;
                       }
@@ -289,25 +297,14 @@ class _WebViewScreenState extends State<WebViewScreen> {
                     print("🔹 ModuleName: ${jsonData['module_name']}");
                     print("🔹 Quiz Score: ${jsonData['quiz_score']}");
 
-                    if (validQuizModuleId(jsonData['module_id']) == null ||
-                        validQuizScore(jsonData['quiz_score']) == null) {
-                      await _storeScoreInSecureStorage(jsonData);
-                      return;
-                    }
-
-                    // Queue results in arrival order; optional metadata must
-                    // not delay a result behind a newer retake.
-                    final messageName = jsonData['module_name'];
-                    final launchName = widget.moduleName;
-                    jsonData['module_name'] =
-                        messageName is String && messageName.trim().isNotEmpty
-                            ? messageName
-                            : launchName != null && launchName.trim().isNotEmpty
-                                ? launchName
-                                : 'Unknown Module';
-
-                    // Store the quiz score in Secure Storage
-                    await _storeScoreInSecureStorage(jsonData);
+                    // Only quiz-shaped JSON is eligible for the legacy fallback.
+                    if (!jsonData.containsKey('quiz_score')) return;
+                    await _storeScoreInSecureStorage(
+                      jsonData,
+                      launchId: launchId,
+                      launchName: launchName,
+                      isCurrentLaunch: isCurrentLaunch,
+                    );
                   } else {
                     print(
                         "⚠️ Warning: Message does not appear to be valid JSON.");
@@ -395,7 +392,12 @@ class _WebViewScreenState extends State<WebViewScreen> {
   }
 
   // Function to store quiz scores in secure storage
-  Future<bool> _storeScoreInSecureStorage(dynamic data) async {
+  Future<bool> _storeScoreInSecureStorage(
+    dynamic data, {
+    required String launchId,
+    required String? launchName,
+    required bool Function() isCurrentLaunch,
+  }) async {
     try {
       // Normalize input (list or map)
       if (data is List && data.isNotEmpty && data.first is Map) {
@@ -405,12 +407,23 @@ class _WebViewScreenState extends State<WebViewScreen> {
         throw const FormatException('Invalid quiz result');
       }
 
-      final moduleId = validQuizModuleId(data['module_id']);
+      final moduleId = validQuizModuleId(launchId);
+      final suppliedId = data['module_id'];
+      if (!isCurrentLaunch() ||
+          (suppliedId != null && validQuizModuleId(suppliedId) != moduleId)) {
+        throw const FormatException(
+            'Quiz result does not match current module');
+      }
       final score = validQuizScore(data['quiz_score']);
       if (moduleId == null || score == null) {
         throw const FormatException('Invalid quiz score or module identifier');
       }
-      final moduleName = data['module_name']?.toString() ?? 'Unknown Module';
+      final messageName = data['module_name'];
+      final moduleName = messageName is String && messageName.trim().isNotEmpty
+          ? messageName
+          : launchName != null && launchName.trim().isNotEmpty
+              ? launchName
+              : 'Unknown Module';
 
       await _pendingScores.save(
         moduleId: moduleId,
