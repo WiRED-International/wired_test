@@ -59,8 +59,8 @@ android {
         targetSdkVersion 36
         // versionCode flutterVersionCode.toInteger()
         // versionName flutterVersionName
-        versionCode 48
-        versionName "2.5.4"
+        versionCode 49
+        versionName "2.5.5"
     }
 
     signingConfigs {
